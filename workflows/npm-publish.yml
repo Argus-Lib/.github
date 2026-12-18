@@ -1,0 +1,195 @@
+# Org-level reusable npm publish workflow for Argus-Lib SDK repos.
+#
+# ONE definition, many callers: each repo adds a thin `.github/workflows/release.yml`
+# that calls this. Editing this file changes every repo's next run (pin a tag ref in
+# the caller if you want controlled rollout instead of `@main`).
+#
+# Contract:
+#   * Trigger is owned by the CALLER (we only assume a `v*` tag push on the default
+#     branch here; the caller may gate further).
+#   * The npm credential is passed in via `secrets: inherit` as NODE_AUTH_TOKEN
+#     (from the org secret ARGUS_LIB_NPM_TOKEN) — never echoed, never in argv.
+#   * Packages declare publishConfig.access=public + files=["dist"]; we only install,
+#     build, test (optionally) and publish.
+#
+# pnpm resolves `workspace:^` / `workspace:*` dependency ranges to concrete semver at
+# publish time, so sibling-linked dev deps need no manual edit before a release.
+
+name: npm-publish
+
+on:
+  workflow_call:
+    inputs:
+      working-directory:
+        description: Dir containing the package.json to publish
+        type: string
+        default: "."
+      node-version:
+        type: string
+        default: "22"
+      pnpm-version:
+        type: string
+        default: "10"
+      install-command:
+        type: string
+        default: "pnpm install --frozen-lockfile"
+      build-command:
+        description: Build command, or "" to skip
+        type: string
+        default: "pnpm run build"
+      test-command:
+        description: Test command, or "" to skip
+        type: string
+        default: ""
+      # Monorepo publishing: publish every workspace package instead of one.
+      recursive:
+        description: Publish all workspace packages (pnpm -r publish)
+        type: boolean
+        default: false
+      filter:
+        description: pnpm --filter expression for recursive publishes
+        type: string
+        default: ""
+      provenance:
+        description: "Attach npm provenance attestations (needs id-token: write)"
+        type: boolean
+        default: true
+      enforce-tag-version:
+        description: Require the git tag (vX.Y.Z) to equal package.json version
+        type: boolean
+        default: true
+      tag-must-be-on-default-branch:
+        type: boolean
+        default: true
+      dry-run:
+        description: Run everything but do not publish
+        type: boolean
+        default: false
+    secrets:
+      # Standard npm auth secret name. Callers may either pass it explicitly or use
+      # `secrets: inherit` (which forwards every secret the caller can see).
+      NODE_AUTH_TOKEN:
+        required: false
+      # Canonical Argus-Lib org secret. Wins if both are supplied.
+      ARGUS_LIB_NPM_TOKEN:
+        required: false
+
+permissions:
+  contents: read
+  id-token: write # npm provenance attestations
+
+concurrency:
+  group: npm-publish-${{ github.repository }}-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: publish (${{ github.ref_name }})
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    env:
+      # npm reads NODE_AUTH_TOKEN; either secret name is accepted so callers can use
+      # `secrets: inherit` with the org-level ARGUS_LIB_NPM_TOKEN unchanged.
+      NODE_AUTH_TOKEN: ${{ secrets.ARGUS_LIB_NPM_TOKEN || secrets.NODE_AUTH_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Full history so the default-branch ancestry check below can resolve.
+          fetch-depth: 0
+
+      - name: Require the tag to be on the default branch
+        # A `v*` tag pushed from a feature branch must not publish.
+        if: ${{ inputs.tag-must-be-on-default-branch && startsWith(github.ref, 'refs/tags/') }}
+        run: |
+          set -euo pipefail
+          default="$(git symbolic-ref refs/remotes/origin/HEAD 2>/dev/null | sed 's@^refs/remotes/origin/@@')"
+          [ -n "$default" ] || default="${{ github.event.repository.default_branch }}"
+          git fetch --no-tags origin "+refs/heads/$default:refs/remotes/origin/$default"
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" "refs/remotes/origin/$default"; then
+            echo "::error::tag $GITHUB_REF_NAME is not on $default — refusing to publish"
+            exit 1
+          fi
+          echo "tag $GITHUB_REF_NAME confirmed on $default"
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: ${{ inputs.pnpm-version }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node-version }}
+          registry-url: "https://registry.npmjs.org"
+          scope: "@argus-lib"
+
+      - name: Require an npm auth token
+        # Fails loudly if the secret never reached the job — the usual cause is the
+        # org policy "Workflow secrets in public repositories" being set to none,
+        # which silently delivers an empty NODE_AUTH_TOKEN to public repos.
+        # Reads the job-level NODE_AUTH_TOKEN (set above from the org secret).
+        run: |
+          set -euo pipefail
+          if [ "${{ inputs.dry-run }}" = "true" ]; then
+            echo "dry-run: token presence not required"; exit 0
+          fi
+          if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
+            echo "::error::NODE_AUTH_TOKEN is empty — check the org secret ARGUS_LIB_NPM_TOKEN exists AND that org Settings → Actions → General → 'Workflow secrets in public repositories' allows sending secrets."
+            exit 1
+          fi
+          echo "npm token present (${#NODE_AUTH_TOKEN} chars)"
+
+      - name: Install
+        run: ${{ inputs.install-command }}
+
+      - name: Tag matches package.json version
+        if: ${{ inputs.enforce-tag-version && startsWith(github.ref, 'refs/tags/') }}
+        run: |
+          set -euo pipefail
+          ver="$(node -p "require('./package.json').version")"
+          tag="${GITHUB_REF_NAME#v}"
+          if [ "$tag" != "$ver" ]; then
+            echo "::error::tag v$tag != package.json version $ver"
+            exit 1
+          fi
+          echo "version $ver matches the tag"
+
+      - name: Build
+        if: ${{ inputs.build-command != '' }}
+        run: ${{ inputs.build-command }}
+
+      - name: Test
+        if: ${{ inputs.test-command != '' }}
+        run: ${{ inputs.test-command }}
+
+      - name: Refuse to overwrite an existing version
+        # Publish is one-shot: a duplicate version must fail loudly, not silently skip.
+        if: ${{ !inputs.dry-run }}
+        run: |
+          set -euo pipefail
+          if [ "${{ inputs.recursive }}" = "true" ]; then
+            echo "(skipped for recursive publishes — pnpm fails on duplicates anyway)"
+            exit 0
+          fi
+          name="$(node -p "require('./package.json').name")"
+          ver="$(node -p "require('./package.json').version")"
+          enc="$(printf '%s' "$name" | sed 's|/|%2F|')"
+          code="$(curl -s -o /dev/null -w '%{http_code}' "https://registry.npmjs.org/$enc/$ver")"
+          if [ "$code" = "200" ]; then
+            echo "::error::$name@$ver already exists on npm — bump the version"
+            exit 1
+          fi
+          echo "$name@$ver is not yet published (registry HTTP $code)"
+
+      - name: Publish
+        run: |
+          set -euo pipefail
+          args=(--no-git-checks --access public)
+          if [ "${{ inputs.provenance }}" = "true" ]; then args+=(--provenance); fi
+          if [ "${{ inputs.dry-run }}" = "true" ]; then args+=(--dry-run); fi
+          if [ "${{ inputs.recursive }}" = "true" ]; then
+            [ -n "${{ inputs.filter }}" ] && args+=(--filter "${{ inputs.filter }}")
+            pnpm -r publish "${args[@]}"
+          else
+            pnpm publish "${args[@]}"
+          fi
