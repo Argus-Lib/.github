@@ -102,11 +102,19 @@ jobs:
       - name: Require the tag to be on the default branch
         # A `v*` tag pushed from a feature branch must not publish.
         if: ${{ inputs.tag-must-be-on-default-branch && startsWith(github.ref, 'refs/tags/') }}
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
-          set -euo pipefail
-          default="$(git symbolic-ref refs/remotes/origin/HEAD 2>/dev/null | sed 's@^refs/remotes/origin/@@')"
-          [ -n "$default" ] || default="${{ github.event.repository.default_branch }}"
-          git fetch --no-tags origin "+refs/heads/$default:refs/remotes/origin/$default"
+          # NOTE: no `set -e` — a failed optional git probe here must not abort the
+          # whole gate (that is what broke the first publish: symbolic-ref returns
+          # non-zero on a detached-tag checkout, and under `pipefail` it killed the
+          # step before the fallback ran). We handle each failure explicitly instead.
+          set -uo pipefail
+          default="${DEFAULT_BRANCH:-main}"
+          if ! git fetch --no-tags origin "+refs/heads/$default:refs/remotes/origin/$default"; then
+            echo "::error::could not fetch origin/$default to verify tag ancestry"
+            exit 1
+          fi
           if ! git merge-base --is-ancestor "$GITHUB_SHA" "refs/remotes/origin/$default"; then
             echo "::error::tag $GITHUB_REF_NAME is not on $default — refusing to publish"
             exit 1
