@@ -123,6 +123,22 @@ jobs:
           registry-url: "https://registry.npmjs.org"
           scope: "@argus-lib"
 
+      - name: Require an npm auth token
+        # Fails loudly if the secret never reached the job — the usual cause is the
+        # org policy "Workflow secrets in public repositories" being set to none,
+        # which silently delivers an empty NODE_AUTH_TOKEN to public repos.
+        # Reads the job-level NODE_AUTH_TOKEN (set above from the org secret).
+        run: |
+          set -euo pipefail
+          if [ "${{ inputs.dry-run }}" = "true" ]; then
+            echo "dry-run: token presence not required"; exit 0
+          fi
+          if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
+            echo "::error::NODE_AUTH_TOKEN is empty — check the org secret ARGUS_LIB_NPM_TOKEN exists AND that org Settings → Actions → General → 'Workflow secrets in public repositories' allows sending secrets."
+            exit 1
+          fi
+          echo "npm token present (${#NODE_AUTH_TOKEN} chars)"
+
       - name: Install
         run: ${{ inputs.install-command }}
 
